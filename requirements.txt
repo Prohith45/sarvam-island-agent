@@ -1,0 +1,5 @@
+sarvamai>=0.1.52
+python-dotenv
+sounddevice
+soundfile
+numpy
