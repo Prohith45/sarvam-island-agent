@@ -21,9 +21,11 @@ exec "$root/.venv/bin/python" - "$root" "${1:-}" <<'PY'
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
+import tomllib
 
 from dotenv import dotenv_values
 
@@ -37,6 +39,10 @@ subprocess.run(
     env=env, check=True, stdout=subprocess.DEVNULL,
 )
 plugin = "sarvam-island-fast-actions"
+deskdive_tools = [
+    "desktop_observe", "desktop_act", "overlay_annotate",
+    "session_status", "session_resume", "session_stop",
+]
 config = {
     "agents": {"defaults": {
         "model": {"primary": "sarvam/sarvam-105b", "fallbacks": []},
@@ -73,6 +79,44 @@ config = {
         "controlUi": {"enabled": False},
     },
 }
+deskdive = shutil.which("deskdive")
+if deskdive:
+    args = ["mcp"]
+    session = os.environ.get("XDG_SESSION_TYPE")
+    if session in {"wayland", "x11"}:
+        args.extend(["--session", session])
+    display_env = {
+        name: os.environ[name]
+        for name in (
+            "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
+            "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "DBUS_SESSION_BUS_ADDRESS",
+        )
+        if os.environ.get(name)
+    }
+    config["mcp"] = {"servers": {"deskdive": {
+        "command": deskdive,
+        "args": args,
+        "env": display_env,
+        "transport": "stdio",
+        "toolFilter": {"include": deskdive_tools},
+        "requestTimeoutMs": 20000,
+    }}}
+    config["tools"]["allow"].extend(f"deskdive__{name}" for name in deskdive_tools)
+    deskdive_config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "deskdive/deskdive.toml"
+    if deskdive_config.is_file():
+        routes = tomllib.loads(deskdive_config.read_text())
+        brain = routes.get("routing", {}).get("brain")
+        if isinstance(brain, str):
+            provider = routes.get("providers", {}).get(brain, {})
+            vision = config["plugins"]["entries"][plugin]["config"]
+            if provider.get("kind") == "ollama" and provider.get("model"):
+                vision.update(visionProvider="ollama", visionModel=provider["model"])
+            elif (
+                provider.get("kind") == "openai-compatible"
+                and provider.get("endpoint", "").rstrip("/") == "https://api.sarvam.ai/v2"
+                and provider.get("model")
+            ):
+                vision.update(visionProvider="sarvam", visionModel=provider["model"])
 with NamedTemporaryFile(mode="w", suffix=".json") as patch:
     json.dump(config, patch)
     patch.flush()

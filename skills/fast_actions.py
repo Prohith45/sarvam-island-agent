@@ -30,6 +30,18 @@ APP_ALIASES = {
     "text editor": "gnome-text-editor",
     "editor": "gnome-text-editor",
 }
+WEB_APP_URLS = {
+    "chatgpt": "https://chatgpt.com",
+    "chat gpt": "https://chatgpt.com",
+    "youtube": "https://www.youtube.com",
+    "github": "https://github.com",
+    "gmail": "https://mail.google.com",
+    "whatsapp": "https://web.whatsapp.com",
+    "whatsapp web": "https://web.whatsapp.com",
+    "gemini": "https://gemini.google.com",
+    "claude": "https://claude.ai",
+    "linkedin": "https://www.linkedin.com",
+}
 BLOCKED_COMMANDS = {"rm", "mkfs", "dd", "sudo", "shutdown", "reboot", "chmod"}
 INFO_ARGUMENTS = {
     "df": {(), ("-h",), ("-h", "/")},
@@ -95,6 +107,8 @@ def open_url(url: str) -> str:
 
 def open_app(app_name: str) -> str:
     name = " ".join(app_name.lower().split())
+    if url := WEB_APP_URLS.get(name):
+        return open_url(url)
     app = APP_ALIASES.get(name, name)
     if app not in ALLOWED_APPS:
         raise ActionError("That app is outside the desktop launcher allowlist.")

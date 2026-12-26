@@ -4,11 +4,16 @@
   "description": "Read-only Ubuntu diagnostics and desktop launchers.",
   "contracts": {
     "tools": ["play_youtube", "open_app", "open_url", "run_safe_command"],
-    "conversationAccess": ["read"]
+    "conversationAccess": ["read"],
+    "agentToolResultMiddleware": ["openclaw"]
   },
   "configSchema": {
     "type": "object",
-    "properties": { "projectRoot": { "type": "string" } },
+    "properties": {
+      "projectRoot": { "type": "string" },
+      "visionModel": { "type": "string", "minLength": 1 },
+      "visionProvider": { "enum": ["ollama", "sarvam"] }
+    },
     "additionalProperties": false
   }
 }

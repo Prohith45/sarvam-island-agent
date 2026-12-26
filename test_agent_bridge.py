@@ -106,6 +106,13 @@ class AgentBridgeTests(unittest.TestCase):
             with self.subTest(url=url), self.assertRaises(fast_actions.ActionError):
                 fast_actions.open_url(url)
 
+    def test_e_chatgpt_app_alias(self) -> None:
+        for name in ("ChatGPT", "chat gpt"):
+            with self.subTest(app=name), patch.object(fast_actions, "open_url") as launch:
+                launch.return_value = "Opened https://chatgpt.com"
+                self.assertEqual(fast_actions.open_app(name), "Opened https://chatgpt.com")
+                launch.assert_called_once_with("https://chatgpt.com")
+
 
 @contextmanager
 def _measure(timings: dict[str, float], stage: str):

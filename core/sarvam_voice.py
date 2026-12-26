@@ -14,6 +14,10 @@ from sarvamai.play import save
 ENV_PATH = Path(__file__).resolve().parents[1] / ".env"
 
 
+class EmptyTranscriptError(RuntimeError):
+    """Saaras completed the request but returned no text."""
+
+
 @cache
 def get_sarvam_client() -> SarvamAI:
     api_key = (dotenv_values(ENV_PATH).get("SARVAM_API_KEY") or "").strip()
@@ -73,9 +77,9 @@ def transcribe_audio(wav_path: str) -> tuple[str, str]:
             model="saaras:v4",
             mode="codemix",
         )
-    transcript = result.transcript.strip()
+    transcript = (result.transcript or "").strip()
     if not transcript:
-        raise RuntimeError("Saaras returned an empty transcript. Try a clearer recording.")
+        raise EmptyTranscriptError("Saaras returned an empty transcript. Try a clearer recording.")
     return transcript, result.language_code or "unknown"
 
 
