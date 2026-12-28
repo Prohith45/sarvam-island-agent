@@ -1,9 +1,13 @@
 {
   "id": "sarvam-island-fast-actions",
   "name": "Sarvam Island Fast Actions",
-  "description": "Read-only Ubuntu diagnostics and desktop launchers.",
+  "description": "Ubuntu desktop launchers, diagnostics, and local productivity tools.",
   "contracts": {
-    "tools": ["play_youtube", "open_app", "open_url", "run_safe_command"],
+    "tools": [
+      "play_youtube", "open_app", "open_url", "run_safe_command", "find_file",
+      "take_note", "read_notes", "add_deadline", "list_deadlines", "finish_deadline",
+      "set_timer", "focus_session", "run_routine", "draft_email", "media_control"
+    ],
     "conversationAccess": ["read"],
     "agentToolResultMiddleware": ["openclaw"]
   },
