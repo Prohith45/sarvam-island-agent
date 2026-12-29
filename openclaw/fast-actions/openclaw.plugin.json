@@ -6,7 +6,7 @@
     "tools": [
       "play_youtube", "open_app", "open_url", "run_safe_command", "find_file",
       "take_note", "read_notes", "add_deadline", "list_deadlines", "finish_deadline",
-      "set_timer", "focus_session", "run_routine", "draft_email", "media_control"
+      "set_timer", "focus_session", "run_routine", "draft_email", "media_control", "youtube_control", "gmail_navigate", "whatsapp_message", "browser_click_text"
     ],
     "conversationAccess": ["read"],
     "agentToolResultMiddleware": ["openclaw"]

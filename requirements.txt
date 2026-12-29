@@ -10,3 +10,5 @@ pyxdg
 rapidfuzz
 psutil
 mss
+
+playwright>=1.51,<2

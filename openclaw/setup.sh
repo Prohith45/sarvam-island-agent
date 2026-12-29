@@ -80,10 +80,7 @@ subprocess.run(
     env=env, check=True, stdout=subprocess.DEVNULL,
 )
 plugin = "sarvam-island-fast-actions"
-deskdive_tools = [
-    "desktop_observe", "desktop_act", "overlay_annotate",
-    "session_status", "session_resume", "session_stop",
-]
+deskdive_tools = ["desktop_observe"]
 config = {
     "agents": {"defaults": {
         "model": {"primary": "sarvam/sarvam-105b", "fallbacks": []},
@@ -196,6 +193,7 @@ with NamedTemporaryFile(mode="w", suffix=".json") as patch:
     subprocess.run(["openclaw", "config", "patch", "--file", patch.name], env=env, check=True)
 subprocess.run(["openclaw", "config", "validate"], env=env, check=True)
 if sys.argv[2] == "--gateway":
+    env["SARVAM_ISLAND_CHROME"] = "1"
     env["SARVAM_ISLAND_TOOL_PATH"] = os.environ.get("PATH", os.defpath)
     os.execvpe("openclaw", [
         "openclaw", "gateway", "run", "--bind", "loopback", "--port", str(config["gateway"]["port"]),

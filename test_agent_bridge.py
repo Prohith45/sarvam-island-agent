@@ -113,6 +113,15 @@ class AgentBridgeTests(unittest.TestCase):
                 self.assertEqual(fast_actions.open_app(name), "Opened https://chatgpt.com")
                 launch.assert_called_once_with("https://chatgpt.com")
 
+    def test_f_spoken_diagnostic_omits_mount_path(self) -> None:
+        self.assertEqual(
+            agent_bridge._spoken_reply(
+                "The GPU is available. The main disk (/dev/nvme0n1p2) has 241 gigabytes free.",
+                single_sentence=True,
+            ),
+            "The GPU is available, and the main disk has 241 gigabytes free.",
+        )
+
 
 @contextmanager
 def _measure(timings: dict[str, float], stage: str):

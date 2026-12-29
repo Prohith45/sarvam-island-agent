@@ -10,7 +10,7 @@ import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Event, Thread
+from threading import Condition, Event, Thread
 from time import monotonic
 from urllib.request import ProxyHandler, build_opener
 from uuid import uuid4
@@ -20,11 +20,13 @@ from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import QApplication
 from sarvamai.core.api_error import ApiError
 from dotenv import dotenv_values
+import httpx
 
 from core import agent_bridge, sarvam_voice
 from core.wake_word import WakeWordListener
 from ui.desktop_hotkey import install_hotkey, install_stop_hotkey
 from ui.dynamic_island import DynamicIsland, LANGUAGES
+from ui.island_widgets import IslandWorker
 
 
 ROOT = Path(__file__).resolve().parent
@@ -44,6 +46,10 @@ ACTION_LABELS = {
     "run_routine": "Running a routine",
     "draft_email": "Opening a Gmail draft",
     "media_control": "Controlling media",
+    "youtube_control": "Controlling YouTube",
+    "gmail_navigate": "Opening Gmail section",
+    "whatsapp_message": "Preparing WhatsApp message",
+    "browser_click_text": "Clicking browser control",
     "play_youtube": "Opening a YouTube video",
     "open_app": "Launching an app",
     "open_url": "Opening a website",
@@ -66,6 +72,9 @@ class GatewayStartup(QThread):
 
     def run(self) -> None:
         try:
+            sarvam_voice.prepare_microphone()
+            if self.isInterruptionRequested():
+                return
             config = STATE / "openclaw.json"
             port = 18827
             if config.is_file():
@@ -194,6 +203,12 @@ class VoiceTurn(QThread):
                 )
         except InterruptedError:
             pass
+        except sarvam_voice.EmptyTranscriptError:
+            self.failed.emit("Didn't catch that")
+        except httpx.TimeoutException:
+            self.failed.emit("The voice service timed out.")
+        except httpx.RequestError:
+            self.failed.emit("Could not reach the voice service.")
         except ApiError as error:
             self.failed.emit(f"Sarvam API request failed (HTTP {error.status_code}).")
         except (RuntimeError, ValueError, OSError) as error:
@@ -222,6 +237,48 @@ class StopTurn(QThread):
             action.join()
 
 
+class GnomeEscape(QThread):
+    """Apply tray and voice Escape bindings without running gsettings on the UI thread."""
+
+    def __init__(self, callback):
+        super().__init__()
+        self.callback = callback
+        self.condition = Condition()
+        self.requested = False
+        self.closing = False
+
+    def set_active(self, active: bool) -> None:
+        with self.condition:
+            self.requested = active
+            self.condition.notify()
+
+    def close(self) -> None:
+        with self.condition:
+            self.closing = True
+            self.condition.notify()
+
+    def run(self) -> None:
+        shortcut = None
+        active = False
+        try:
+            while True:
+                with self.condition:
+                    self.condition.wait_for(lambda: self.closing or active != self.requested)
+                    if self.closing:
+                        break
+                    active = self.requested
+                if active:
+                    shortcut = install_stop_hotkey(
+                        self.callback, [sys.executable, str(ROOT / "app.py"), "--stop-turn"],
+                    )
+                elif shortcut is not None:
+                    shortcut.close()
+                    shortcut = None
+        finally:
+            if shortcut is not None:
+                shortcut.close()
+
+
 class IslandController(QObject):
     wake_detected = pyqtSignal()
 
@@ -230,6 +287,7 @@ class IslandController(QObject):
         self.qt = qt
         self.options = options
         self.pill = DynamicIsland(options.language)
+        self.hud = IslandWorker(self)
         self.gateway = GatewayStartup()
         self.server = server
         self.ready = False
@@ -239,20 +297,58 @@ class IslandController(QObject):
         self.wake = None
         self.hotkey = None
         self.stop_hotkey = None
+        self.gnome_escape = None
+        if (os.environ.get("XDG_SESSION_TYPE") == "wayland"
+                and "gnome" in os.environ.get("XDG_CURRENT_DESKTOP", "").lower()):
+            self.gnome_escape = GnomeEscape(self._escape)
+            self.gnome_escape.start()
         self.stop_worker = None
         self.stopped = False
-        self.last_error = ""
         self.cooldown = QTimer(self, singleShot=True, interval=1500)
         self.cooldown.timeout.connect(self._idle)
         self.pill.listen_requested.connect(self.toggle_listening)
         self.pill.quit_requested.connect(self.shutdown)
         self.pill.stop_requested.connect(self.stop_turn)
+        self.pill.expanded_changed.connect(self._tray_changed)
+        self.pill.launch_requested.connect(self._launch_from_tray)
+        self.pill.media_requested.connect(self._media_from_tray)
+        self.hud.snapshot.connect(self.pill.update_hud)
+        self.hud.weather.connect(self.pill.update_weather)
         self.wake_detected.connect(self.start_turn)
         self.gateway.available.connect(self._gateway_result)
         self.server.newConnection.connect(self._accept_shortcut)
         self.pill.show()
         self._stage("IDLE", "Starting…", "")
         self.gateway.start()
+        self.hud.start()
+
+    def _launch_from_tray(self, name: str) -> None:
+        if not self.busy and self.pill.expanded and self.hud.launch(name) and name != "Focus":
+            self.pill.set_expanded(False)
+
+    def _media_from_tray(self, action: str) -> None:
+        if not self.busy and self.pill.expanded and self.pill.hud.media:
+            self.hud.media_action(self.pill.hud.media, action)
+
+    def _arm_escape(self) -> None:
+        if self.gnome_escape is not None:
+            self.gnome_escape.set_active(True)
+        elif self.stop_hotkey is None:
+            self.stop_hotkey = install_stop_hotkey(
+                self._escape, [sys.executable, str(ROOT / "app.py"), "--stop-turn"],
+            )
+
+    def _tray_changed(self, expanded: bool) -> None:
+        if expanded:
+            self._arm_escape()
+        elif not self.busy:
+            self._release_stop_hotkey()
+
+    def _escape(self) -> None:
+        if self.pill.expanded:
+            self.pill.set_expanded(False)
+        else:
+            self.stop_turn()
 
     def _accept_shortcut(self) -> None:
         while self.server.hasPendingConnections():
@@ -262,7 +358,7 @@ class IslandController(QObject):
                 if message == b"listen":
                     self.toggle_listening()
                 elif message == b"stop":
-                    self.stop_turn()
+                    self._escape()
                 connection.disconnectFromServer()
             client.readyRead.connect(activate)
             client.disconnected.connect(client.deleteLater)
@@ -302,10 +398,8 @@ class IslandController(QObject):
             return
         self.busy = True
         self.stopped = False
-        self.stop_hotkey = install_stop_hotkey(
-            self.stop_turn, [sys.executable, str(ROOT / "app.py"), "--stop-turn"],
-        )
-        self.last_error = ""
+        self._arm_escape()
+        self.pill.set_expanded(False)
         self.pill.setToolTip("")
         if self.wake is not None:
             self.wake.pause()
@@ -330,10 +424,9 @@ class IslandController(QObject):
     def _voice_error(self, message: str) -> None:
         if self.stopped or self.closing:
             return
-        self.last_error = message
         log.warning("%s", message)
-        self.pill.setToolTip(message)
-        self.pill.show_state("THINKING", "Voice turn paused", message)
+        caption = message if message == "Didn't catch that" else "Action unavailable"
+        self.pill.show_notice(caption, message)
 
     @pyqtSlot()
     def _finished(self) -> None:
@@ -345,7 +438,9 @@ class IslandController(QObject):
             self.cooldown.start()
 
     def _release_stop_hotkey(self) -> None:
-        if self.stop_hotkey is not None:
+        if self.gnome_escape is not None:
+            self.gnome_escape.set_active(False)
+        elif self.stop_hotkey is not None:
             self.stop_hotkey.close()
             self.stop_hotkey = None
 
@@ -382,7 +477,8 @@ class IslandController(QObject):
     def _idle(self) -> None:
         self._release_stop_hotkey()
         self.busy = False
-        self._stage("IDLE", "Try again" if self.last_error else "", "")
+        self.pill.setToolTip("")
+        self._stage("IDLE", "", "")
         if self.wake is not None:
             self.wake.resume()
 
@@ -391,18 +487,31 @@ class IslandController(QObject):
             return
         self.closing = True
         self.pill.hide()
+        self.hud.close()
         self.cooldown.stop()
         if self.hotkey is not None:
             self.hotkey.close()
         if self.wake is not None:
             self.wake.stop()
         self.stop_turn()
+        self._release_stop_hotkey()
+        if self.gnome_escape is not None:
+            self.gnome_escape.close()
         self.gateway.requestInterruption()
         self.server.close()
         self._finish_shutdown()
 
+    def wait_for_shutdown(self) -> None:
+        """Reap owned workers even if Qt is already leaving its event loop."""
+        self.shutdown()
+        for worker in (self.gateway, self.turn, self.stop_worker, self.gnome_escape):
+            if worker is not None:
+                worker.wait()
+        self.gateway.stop_owned_gateway()
+
     def _finish_shutdown(self) -> None:
-        if self.gateway.isRunning() or self.turn is not None or self.stop_worker is not None:
+        if (self.gateway.isRunning() or self.turn is not None or self.stop_worker is not None
+                or (self.gnome_escape is not None and self.gnome_escape.isRunning())):
             QTimer.singleShot(100, self._finish_shutdown)
             return
         self.gateway.stop_owned_gateway()
@@ -463,9 +572,13 @@ def main() -> int:
             return 1
 
     controller = IslandController(qt, options, server)
+    qt.aboutToQuit.connect(controller.shutdown)
     signal.signal(signal.SIGINT, lambda *_: controller.shutdown())
     signal.signal(signal.SIGTERM, lambda *_: controller.shutdown())
-    return qt.exec()
+    try:
+        return qt.exec()
+    finally:
+        controller.wait_for_shutdown()
 
 
 if __name__ == "__main__":

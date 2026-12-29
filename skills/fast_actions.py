@@ -14,11 +14,19 @@ import subprocess
 import struct
 import sys
 import tempfile
+from threading import Thread
 import time
 import wave
 from urllib.error import URLError
 from urllib.parse import urlencode
 from urllib.request import urlopen
+from uuid import uuid4
+
+
+if __package__:
+    from .browser_actions import BrowserActionError, browser_click_text, gmail_navigate, launch_chrome, whatsapp_message, youtube_control
+else:
+    from browser_actions import BrowserActionError, browser_click_text, gmail_navigate, launch_chrome, whatsapp_message, youtube_control
 
 
 ALLOWED_APPS = {
@@ -103,6 +111,9 @@ def open_url(url: str) -> str:
     url = url.strip()
     if not url.startswith(("http://", "https://")):
         raise ActionError("Use a URL starting with http:// or https://.")
+    if os.environ.get("SARVAM_ISLAND_CHROME") == "1":
+        launch_chrome(url)
+        return f"Opened {url}"
     try:
         subprocess.run(
             ["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -178,10 +189,11 @@ def _short_text(value: str, label: str, limit: int) -> str:
 
 
 def _detach(argv: list[str]) -> None:
-    subprocess.Popen(
+    process = subprocess.Popen(
         argv, shell=False, start_new_session=True, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
+    Thread(target=process.wait, daemon=True).start()
 
 
 def find_file(query: str) -> str:
@@ -230,9 +242,13 @@ def find_file(query: str) -> str:
     return f"Opening {label}."
 
 
+def _data_directory() -> Path:
+    return Path.home() / "SarvamIslandData"
+
+
 @contextmanager
 def _locked_data():
-    directory = Path.home() / "SarvamIslandData"
+    directory = _data_directory()
     directory.mkdir(mode=0o700, exist_ok=True)
     with (directory / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -278,12 +294,12 @@ def _deadlines(path: Path) -> list[dict]:
         raise ActionError("The saved deadlines could not be read.") from error
 
 
-def _save_deadlines(path: Path, rows: list[dict]) -> None:
-    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=".deadlines-")
+def _save_json(path: Path, data: object) -> None:
+    fd, temp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}-")
     temporary = Path(temp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as output:
-            json.dump(rows, output, ensure_ascii=False, indent=2)
+            json.dump(data, output, ensure_ascii=False, indent=2)
             output.write("\n")
             output.flush()
             os.fsync(output.fileno())
@@ -301,8 +317,12 @@ def add_deadline(title: str, when: str) -> str:
         if any(row["title"].casefold() == title.casefold() and not row["done"] for row in rows):
             raise ActionError("A pending deadline already uses that title.")
         rows.append({"title": title, "when": when, "done": False})
-        _save_deadlines(path, rows)
+        _save_json(path, rows)
     return f"Added {title}, due {when}."
+
+
+def pending_deadlines() -> list[dict]:
+    return [row for row in _deadlines(_data_directory() / "deadlines.json") if not row["done"]]
 
 
 def list_deadlines() -> str:
@@ -324,7 +344,7 @@ def finish_deadline(title: str) -> str:
         for row in rows:
             if not row["done"] and row["title"].casefold() == key:
                 row["done"] = True
-                _save_deadlines(path, rows)
+                _save_json(path, rows)
                 return f"Marked {row['title']} complete."
     raise ActionError("No pending deadline has that exact title.")
 
@@ -337,8 +357,20 @@ def _timer_minutes(minutes: float) -> float:
     return minutes
 
 
-def _timer_alert(seconds: float, label: str) -> None:
-    time.sleep(seconds)
+def _timer_alert(seconds: float, label: str, focus_id: str | None = None) -> None:
+    if focus_id is None:
+        time.sleep(seconds)
+    else:
+        while (state := _focus_state()).get("id") == focus_id:
+            remaining = state["ends_at"] - time.time()
+            if remaining <= 0:
+                break
+            time.sleep(min(remaining, 2))
+        with _locked_data() as directory:
+            state = _focus_state()
+            if state.get("id") != focus_id:
+                return
+            _end_focus(directory, state)
     try:
         _detach(["notify-send", "--urgency=critical", "--app-name=Sarvam Island", "Timer finished", "--", label])
     except OSError:
@@ -368,12 +400,19 @@ def _timer_alert(seconds: float, label: str) -> None:
 def set_timer(minutes: float, label: str = "timer") -> str:
     minutes = _timer_minutes(minutes)
     label = _short_text(label, "timer label", 100)
-    try:
-        _detach([sys.executable, str(Path(__file__).resolve()), "--timer-alert", str(minutes * 60), label])
-    except OSError as error:
-        raise ActionError("Could not start the timer.") from error
+    _start_timer(minutes, label)
     duration = f"{minutes:g} minutes" if minutes >= 1 else f"{minutes * 60:g} seconds"
     return f"Started a timer for {duration}."
+
+
+def _start_timer(minutes: float, label: str, focus_id: str | None = None) -> None:
+    args = [sys.executable, str(Path(__file__).resolve()), "--timer-alert", str(minutes * 60), label]
+    if focus_id is not None:
+        args.append(focus_id)
+    try:
+        _detach(args)
+    except OSError as error:
+        raise ActionError("Could not start the timer.") from error
 
 
 def _set_dnd(enabled: bool) -> str:
@@ -388,10 +427,75 @@ def _set_dnd(enabled: bool) -> str:
     return "Do Not Disturb is on." if enabled else "Do Not Disturb is off."
 
 
+def _focus_state() -> dict:
+    try:
+        state = json.loads((_data_directory() / "focus.json").read_text())
+        if isinstance(state, dict):
+            ends_at = state.get("ends_at")
+            if type(ends_at) in (int, float) and math.isfinite(ends_at):
+                return state
+    except (OSError, ValueError, OverflowError):
+        pass
+    return {}
+
+
+def focus_ends_at() -> float:
+    return _focus_state().get("ends_at", 0)
+
+
+def _end_focus(directory: Path, state: dict) -> None:
+    (directory / "focus.json").unlink(missing_ok=True)
+    if state.get("restore_banners"):
+        try:
+            _set_dnd(False)
+        except ActionError:
+            pass
+
+
+def _begin_focus(minutes: float, *, toggle: bool = False) -> list[str]:
+    with _locked_data() as directory:
+        previous = _focus_state()
+        if toggle and previous.get("ends_at", 0) > time.time():
+            _end_focus(directory, previous)
+            return ["Focus session ended."]
+        restore_banners = bool(previous.get("restore_banners"))
+        if not restore_banners:
+            try:
+                settings = subprocess.check_output(
+                    ["gsettings", "get", "org.gnome.desktop.notifications", "show-banners"],
+                    text=True, stderr=subprocess.DEVNULL, timeout=2,
+                )
+                restore_banners = settings.strip() == "true"
+            except (OSError, subprocess.SubprocessError):
+                pass
+        token = uuid4().hex
+        state = {"id": token, "ends_at": time.time() + minutes * 60, "restore_banners": restore_banners}
+        path = directory / "focus.json"
+        _save_json(path, state)
+        try:
+            _start_timer(minutes, "Focus session", token)
+        except ActionError:
+            if previous:
+                _save_json(path, previous)
+            else:
+                path.unlink(missing_ok=True)
+            raise
+        replies = [f"Started a focus timer for {minutes:g} minutes."]
+        try:
+            replies.append(_set_dnd(True))
+        except ActionError as error:
+            replies.append(str(error))
+        return replies
+
+
+def toggle_focus_session() -> str:
+    return " ".join(_begin_focus(25, toggle=True))
+
+
 def focus_session(minutes: float = 25, topic: str = "", *, music: bool = False) -> str:
     minutes = _timer_minutes(minutes)
-    replies = [set_timer(minutes, "Focus session")]
-    actions = [(_set_dnd, True)]
+    replies = _begin_focus(minutes)
+    actions = []
     if topic.strip():
         actions.append((find_file, topic))
     if music:
@@ -400,7 +504,7 @@ def focus_session(minutes: float = 25, topic: str = "", *, music: bool = False) 
     for action, argument in actions:
         try:
             replies.append(action(argument))
-        except ActionError as error:
+        except (ActionError, BrowserActionError) as error:
             replies.append(str(error))
     return " ".join(replies)
 
@@ -421,7 +525,7 @@ def run_routine(mode: str) -> str:
     for action, argument in routines[mode]:
         try:
             outcomes.append(action(argument))
-        except ActionError as error:
+        except (ActionError, BrowserActionError) as error:
             outcomes.append(str(error))
     if mode == "demo":
         battery = sensors_battery()
@@ -467,13 +571,13 @@ def media_control(action: str) -> str:
 TOOLS = {action.__name__: action for action in (
     play_youtube, open_app, open_url, run_safe_command, find_file, take_note, read_notes,
     add_deadline, list_deadlines, finish_deadline, set_timer, focus_session, run_routine,
-    draft_email, media_control,
+    draft_email, media_control, youtube_control, gmail_navigate, whatsapp_message, browser_click_text,
 )}
 
 
 def _main() -> None:
-    if len(sys.argv) == 4 and sys.argv[1] == "--timer-alert":
-        _timer_alert(_timer_minutes(float(sys.argv[2]) / 60) * 60, sys.argv[3])
+    if len(sys.argv) in (4, 5) and sys.argv[1] == "--timer-alert":
+        _timer_alert(_timer_minutes(float(sys.argv[2]) / 60) * 60, sys.argv[3], *sys.argv[4:])
         return
     try:
         action, *arguments = sys.argv[1:]
@@ -482,7 +586,7 @@ def _main() -> None:
             output = TOOLS[action](**parameters)
         else:
             output = TOOLS[action](*arguments)
-    except ActionError as error:
+    except (ActionError, BrowserActionError) as error:
         result = {"ok": False, "output": str(error)}
     except (KeyError, TypeError, ValueError):
         result = {"ok": False, "output": "Invalid action or arguments."}

@@ -3,10 +3,12 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 
 
+const browserActions = new Set(["youtube_control", "gmail_navigate", "whatsapp_message", "browser_click_text"]);
+
 function runAction(python, script, name, params, env, signal) {
   return new Promise((resolve, reject) => {
     const child = execFile(python, [script, name, "--json"], {
-      env, signal, timeout: 12000, maxBuffer: 16000,
+      env, signal, timeout: browserActions.has(name) ? 30000 : 12000, maxBuffer: 16000,
     }, (error, stdout) => error ? reject(error) : resolve(stdout));
     child.stdin.on("error", reject);
     child.stdin.end(JSON.stringify(params ?? {}));
@@ -73,6 +75,7 @@ async function describeDesktopImages({ result }, model, provider) {
 }
 
 const text = { type: "string" };
+const choice = (...values) => ({ type: "string", enum: values });
 const minutes = { type: "number", minimum: 1 / 60, maximum: 1440 };
 const tools = [
   ["play_youtube", "query", "Find the top YouTube video and open it in the default browser."],
@@ -90,6 +93,10 @@ const tools = [
   ["run_routine", { mode: { enum: ["study", "work", "chill", "demo"] } }, "Run the named study, work, chill, or demo routine.", ["mode"]],
   ["draft_email", { to: text, subject: text, body: text }, "Open a Gmail compose draft in Chrome for the user to review and send. Never send it.", ["to", "subject", "body"]],
   ["media_control", { action: { enum: ["play", "pause", "toggle", "next", "previous"] } }, "Control media playback with playerctl.", ["action"]],
+  ["youtube_control", { action: choice("skip_ad", "fullscreen", "exit_fullscreen", "play_pause", "mute", "next") }, "Control the open YouTube player in the Sarvam Chrome profile.", ["action"]],
+  ["gmail_navigate", { section: choice("inbox", "spam", "sent", "drafts", "starred") }, "Navigate to the requested Gmail section in Chrome.", ["section"]],
+  ["whatsapp_message", { contact: text, message: text, send: { type: "boolean" } }, "Draft one message for an exact WhatsApp contact. Set send true only if the user explicitly asks to send this message to this contact.", ["contact", "message"]],
+  ["browser_click_text", { target_text: text }, "Click an unambiguous visible text label in the active Chrome tab. Use a named service tool when available.", ["target_text"]],
 ];
 
 export default {
@@ -102,13 +109,13 @@ export default {
     const visionProvider = api.pluginConfig?.visionProvider ?? "ollama";
     api.registerAgentToolResultMiddleware((event) => describeDesktopImages(event, visionModel, visionProvider), {
       runtimes: ["openclaw"],
-      matcher: ["deskdive__desktop_observe", "deskdive__desktop_act"],
+      matcher: ["deskdive__desktop_observe"],
     });
     api.on("before_prompt_build", () => ({
       prependSystemContext: [
         "You are a desktop voice assistant. Prefer the available Tier 1 tools for local actions.",
-        "Use play_youtube for requests to find or play a YouTube video.",
-        "Always use open_url for websites and web apps, including services named without a URL. Use open_app for installed desktop apps.",
+        "Use play_youtube to find a new video, and youtube_control for the current YouTube video or ad.",
+        "Use open_url to launch websites, then the relevant Chrome action for any in-browser controls. Use DeskDive only to observe the desktop.",
         "Use run_safe_command for system checks and the named productivity tool for notes, deadlines, timers, focus, routines, file search, Gmail drafts, and media.",
         "Check every requested item and report only what the tool results confirm.",
         "Avoid repeating completed actions. For a system status check, summarize everything in one sentence.",
@@ -149,8 +156,11 @@ export default {
             return { content: [{ type: "text", text: output }], isError: !ok };
           } catch (error) {
             const reason = error?.code || error?.name || "unknown error";
+            const message = browserActions.has(name) && error?.killed && !signal?.aborted
+              ? "Chrome timed out. Check the tab before retrying."
+              : "The local action failed (" + reason + ").";
             return {
-              content: [{ type: "text", text: `The local action failed (${reason}).` }],
+              content: [{ type: "text", text: message }],
               isError: true,
             };
           }

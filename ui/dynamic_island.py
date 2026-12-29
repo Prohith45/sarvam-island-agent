@@ -1,6 +1,7 @@
 """Frameless PyQt6 overlay for the five voice-agent states."""
 
 from collections import deque
+from datetime import datetime
 from math import sin
 import os
 from time import monotonic
@@ -8,6 +9,9 @@ from time import monotonic
 from PyQt6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRect, QRectF, QPointF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QIcon, QKeySequence, QMouseEvent, QPainter, QPen, QPixmap, QShortcut
 from PyQt6.QtWidgets import QApplication, QMenu, QPushButton, QWidget
+
+
+from ui.island_widgets import HudSnapshot, IslandTray, Weather, countdown
 
 
 LANGUAGES = {
@@ -18,7 +22,9 @@ LANGUAGES = {
 }
 
 SIZES = {
-    "IDLE": (180, 36),
+    "IDLE": (338, 36),
+    "TRAY": (398, 206),
+    "NOTICE": (255, 36),
     "LISTENING": (420, 96),
     "THINKING": (420, 108),
     "EXECUTING": (420, 108),
@@ -46,6 +52,10 @@ class DynamicIsland(QWidget):
     language_changed = pyqtSignal(str)
     quit_requested = pyqtSignal()
     stop_requested = pyqtSignal()
+    expanded_changed = pyqtSignal(bool)
+    launch_requested = pyqtSignal(str)
+    media_requested = pyqtSignal(str)
+
 
     def __init__(self, language: str):
         super().__init__(flags=(
@@ -55,7 +65,7 @@ class DynamicIsland(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setWindowTitle("Sarvam Island")
-        self.setAccessibleName("Sarvam Island. Click to speak. Right-click to change language.")
+        self.setAccessibleName("Sarvam Island. Open the tray, use the microphone, or right-click for language.")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.language = language
         self.detected_language = None
@@ -65,6 +75,26 @@ class DynamicIsland(QWidget):
         self._levels = deque([0.0] * 26, maxlen=26)
         self._started = monotonic()
         self._screen = None
+        self.expanded = False
+        self.hud = HudSnapshot()
+        self.weather: Weather | None = None
+        self._now = datetime.now().astimezone()
+        self.tray = IslandTray(self)
+        self.tray.launch_requested.connect(self.launch_requested.emit)
+        self.tray.media_requested.connect(self.media_requested.emit)
+        self.tray.speak_requested.connect(self.listen_requested.emit)
+        self.tray.hide()
+        self.chevron = QPushButton("⌄", self)
+        self.chevron.setToolTip("Expand tray")
+        self.chevron.setAccessibleName("Expand tray")
+        self.chevron.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.chevron.setFixedSize(25, 24)
+        self.chevron.setStyleSheet("""
+            QPushButton { color: #8FAEAA; background: transparent; border: 0; font-size: 17px; }
+            QPushButton:hover { color: #C9F3E8; background: #213334; border-radius: 8px; }
+        """)
+        self.chevron.clicked.connect(self.toggle_tray)
+
         self.mic_button = QPushButton(_microphone_icon(), "", self)
         self.mic_button.setAccessibleName("Start or send voice recording")
         self.mic_button.setToolTip("Start listening (Alt+Space)")
@@ -87,7 +117,7 @@ class DynamicIsland(QWidget):
         self.stop_button.clicked.connect(self.stop_requested.emit)
         self.stop_button.hide()
         self.escape = QShortcut(QKeySequence("Escape"), self)
-        self.escape.activated.connect(self.stop_requested.emit)
+        self.escape.activated.connect(self.handle_escape)
         self.escape.setEnabled(False)
 
         self._animation = QPropertyAnimation(self, b"geometry", self)
@@ -96,6 +126,9 @@ class DynamicIsland(QWidget):
         self._timer = QTimer(self, interval=40)
         self._timer.timeout.connect(self.update)
         self._timer.start()
+        self._clock = QTimer(self, interval=1000)
+        self._clock.timeout.connect(self._update_clock)
+        self._clock.start()
         QApplication.instance().primaryScreenChanged.connect(self._use_screen)
         self._use_screen(QApplication.primaryScreen())
 
@@ -112,7 +145,7 @@ class DynamicIsland(QWidget):
 
     def _geometry(self) -> QRect:
         area = self._screen.availableGeometry() if self._screen else QRect(0, 0, 800, 600)
-        width, height = SIZES[self.state]
+        width, height = SIZES["TRAY" if self.expanded else self.state]
         width = min(width, area.width() - 16)
         y = area.y() + 8
         if (self._screen and os.environ.get("XDG_SESSION_TYPE") == "wayland"
@@ -125,6 +158,12 @@ class DynamicIsland(QWidget):
         self._animation.stop()
         self.setGeometry(self._geometry())
 
+    def _animate_geometry(self) -> None:
+        self._animation.stop()
+        self._animation.setStartValue(self.geometry())
+        self._animation.setEndValue(self._geometry())
+        self._animation.start()
+
     def show_state(self, state: str, caption: str = "", detail: str = "") -> None:
         changed = state != self.state
         self.state, self.caption, self.detail = state, caption, detail
@@ -132,32 +171,77 @@ class DynamicIsland(QWidget):
             self._started = monotonic()
             if state == "LISTENING":
                 self._levels.extend([0.0] * self._levels.maxlen)
-            self._animation.stop()
-            self._animation.setStartValue(self.geometry())
-            self._animation.setEndValue(self._geometry())
-            self._animation.start()
-        self.stop_button.setVisible(state != "IDLE")
+            if self.expanded:
+                self.set_expanded(False)
+            else:
+                self._animate_geometry()
+        self.chevron.setVisible(state == "IDLE")
+        self.stop_button.setVisible(state not in {"IDLE", "NOTICE"})
         self.mic_button.setVisible(state in {"IDLE", "LISTENING"})
         self.mic_button.setToolTip(
             "Finish and send recording (Alt+Space)" if state == "LISTENING" else "Start listening (Alt+Space)"
         )
-        self.escape.setEnabled(state != "IDLE")
-        self._place_stop_button()
+        self.escape.setEnabled(self.expanded or state not in {"IDLE", "NOTICE"})
+        self._place_controls()
         self.update()
 
-    def _place_stop_button(self) -> None:
+    def show_notice(self, caption: str, detail: str) -> None:
+        self.setToolTip(detail)
+        self.show_state("NOTICE", caption)
+
+    def toggle_tray(self) -> None:
+        self.set_expanded(not self.expanded)
+
+    def set_expanded(self, expanded: bool) -> None:
+        expanded = expanded and self.state == "IDLE"
+        if expanded == self.expanded:
+            return
+        self.expanded = expanded
+        self.tray.setVisible(expanded)
+        label = "Collapse tray" if expanded else "Expand tray"
+        self.chevron.setText("⌃" if expanded else "⌄")
+        self.chevron.setToolTip(label)
+        self.chevron.setAccessibleName(label)
+        self.escape.setEnabled(expanded or self.state not in {"IDLE", "NOTICE"})
+        self._update_clock()
+        self._animate_geometry()
+        self.expanded_changed.emit(expanded)
+
+    def handle_escape(self) -> None:
+        if self.expanded:
+            self.set_expanded(False)
+        elif self.state not in {"IDLE", "NOTICE"}:
+            self.stop_requested.emit()
+
+    def update_hud(self, data: HudSnapshot) -> None:
+        self.hud = data
+        self._update_clock()
+
+    def update_weather(self, weather: Weather | None) -> None:
+        self.weather = weather
+        self._update_clock()
+
+    def _update_clock(self) -> None:
+        self._now = datetime.now().astimezone()
+        if self.expanded:
+            self.tray.refresh(self.hud, self.weather, self._now)
+        self.update()
+
+    def _place_controls(self) -> None:
         self.stop_button.move(self._badge()[0].x() - 32, 7)
+        self.chevron.move(self.width() - 31, 6)
+        self.tray.setGeometry(12, 41, max(0, self.width() - 24), max(0, self.height() - 52))
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        self._place_stop_button()
+        self._place_controls()
 
     def add_mic_level(self, rms: float) -> None:
         self._levels.append(min(1, rms * 9))
 
     def set_detected_language(self, language: str) -> None:
         self.detected_language = language
-        self._place_stop_button()
+        self._place_controls()
         self.update()
 
     def _badge(self) -> tuple[QRect, str]:
@@ -168,7 +252,8 @@ class DynamicIsland(QWidget):
         else:
             label = "AUTO"
         width = 72 if "·" in label else 48
-        return QRect(self.width() - width - 12, 8, width, 20), label
+        inset = 38 if self.state == "IDLE" else 12
+        return QRect(self.width() - width - inset, 8, width, 20), label
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
@@ -178,7 +263,7 @@ class DynamicIsland(QWidget):
         bounds = QRectF(self.rect()).adjusted(2, 2, -2, -2)
         radius = min(24, bounds.height() / 2)
         painter.setPen(QPen(QColor("#293339"), 1.4))
-        painter.setBrush(QColor("#0B0B0D"))
+        painter.setBrush(QColor(16, 26, 29, 248) if self.expanded else QColor("#0B0B0D"))
         painter.drawRoundedRect(bounds, radius, radius)
 
         badge, label = self._badge()
@@ -190,11 +275,28 @@ class DynamicIsland(QWidget):
         painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, label)
 
         color = QColor("#80E9D2")
-        if self.state == "IDLE":
-            painter.setPen(QColor("#E5EEEF"))
+        if self.state in {"IDLE", "NOTICE"}:
+            painter.setPen(QColor("#F6C58B" if self.state == "NOTICE" else "#E5EEEF"))
             painter.setFont(QFont("Sans Serif", 10, QFont.Weight.DemiBold))
-            text = self.caption or "Sarvam"
-            area = QRect(43, 8, badge.x() - 47, 20)
+            text = self.caption
+            left = 15 if self.state == "NOTICE" else 43
+            if not text:
+                track = self.hud.media
+                if self.expanded:
+                    text = "Sarvam Island"
+                elif track and track.playing:
+                    painter.setPen(QColor(104, 225, 196, 180 + round(65 * (1 + sin(elapsed * 4)) / 2)))
+                    painter.drawText(QRect(43, 8, 15, 20), Qt.AlignmentFlag.AlignVCenter, "♪")
+                    painter.setPen(QColor("#E5EEEF"))
+                    left = 61
+                    text = track.title or track.source
+                elif timer := countdown(self.hud.focus_until, self._now):
+                    text = f"Focus · {timer}"
+                else:
+                    text = self._now.strftime("%-I:%M %p · %a %-d %b")
+                    if self.weather:
+                        text += f" · {self.weather.temperature}"
+            area = QRect(left, 8, max(0, badge.x() - left - 4), 20)
             painter.drawText(area, Qt.AlignmentFlag.AlignVCenter,
                              painter.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, area.width()))
             return
@@ -237,7 +339,10 @@ class DynamicIsland(QWidget):
         ):
             self._show_menu()
         elif event.button() == Qt.MouseButton.LeftButton:
-            self.listen_requested.emit()
+            if self.state == "IDLE":
+                self.toggle_tray()
+            elif self.state == "LISTENING":
+                self.listen_requested.emit()
 
     def _show_menu(self) -> None:
         menu = QMenu(self)

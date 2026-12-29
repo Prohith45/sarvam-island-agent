@@ -3,6 +3,8 @@
 from collections.abc import Callable
 from functools import cache
 import os
+import re
+import subprocess
 from pathlib import Path
 from threading import Event
 
@@ -21,13 +23,30 @@ class EmptyTranscriptError(RuntimeError):
     """Saaras completed the request but returned no text."""
 
 
+def prepare_microphone() -> None:
+    """Bring a quiet or muted PipeWire source to the demo recording level."""
+    source = "@DEFAULT_AUDIO_SOURCE@"
+    try:
+        volume = subprocess.check_output(
+            ["wpctl", "get-volume", source], text=True, stderr=subprocess.DEVNULL, timeout=2,
+        )
+        level = re.search(r"Volume:\s+([0-9]+(?:\.[0-9]+)?)", volume)
+        if not level or (float(level[1]) >= 0.80 and "[MUTED]" not in volume):
+            return
+        for args in (("set-volume", source, "0.90"), ("set-mute", source, "0")):
+            subprocess.run(["wpctl", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=2, check=True)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 @cache
 def get_sarvam_client() -> SarvamAI:
     api_key = (os.environ.get("SARVAM_API_KEY") or dotenv_values(ENV_PATH).get("SARVAM_API_KEY") or "").strip()
     if api_key in {"", "your_key_here"}:
         raise RuntimeError("Set SARVAM_API_KEY in the project's .env file.")
     # The SDK reads its constructor's environment default when it is imported.
-    return SarvamAI(api_subscription_key=api_key)
+    return SarvamAI(api_subscription_key=api_key, timeout=12.0)
 
 
 def record_until_silence(
@@ -46,6 +65,7 @@ def record_until_silence(
     fixed_floor = 250  # On the signed 16-bit PCM scale.
     threshold = fixed_floor
     room_levels = []
+    peak_rms = 0.0
     quiet_frames = 0
     heard_speech = False
     chunks = []
@@ -64,6 +84,7 @@ def record_until_silence(
 
             # Convert before squaring to avoid overflow in the PCM samples.
             rms = float(np.sqrt(np.mean(np.square(chunk, dtype=np.float32))))
+            peak_rms = max(peak_rms, rms)
             if on_rms is not None:
                 on_rms(rms / 32768)
             if room_frames:
@@ -86,8 +107,11 @@ def record_until_silence(
             if quiet_frames >= silence_frames:
                 break
 
-    if not heard_speech and (stop_event is None or not stop_event.is_set()):
-        raise RuntimeError("No speech detected. Check your default microphone and speak closer to it.")
+    # A manually cut recording can end inside calibration. Keep audible clips
+    # from that window, while rejecting silence before sending any audio.
+    early_manual_speech = room_frames and stop_event is not None and stop_event.is_set() and peak_rms > fixed_floor
+    if not heard_speech and not early_manual_speech:
+        raise EmptyTranscriptError("Didn't catch that")
 
     sf.write(out_wav, np.concatenate(chunks), sample_rate, format="WAV", subtype="PCM_16")
     return out_wav

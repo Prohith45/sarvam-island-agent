@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -16,6 +17,7 @@ from dotenv import dotenv_values
 from core import agent_bridge
 from core.sarvam_voice import ENV_PATH
 from skills.fast_actions import TOOLS
+from skills import browser_actions
 
 
 def _command(*args: str, env: dict | None = None, timeout: int = 12) -> str:
@@ -78,7 +80,11 @@ def demo_check(languages: set[str]) -> int:
         enabled = set(config["tools"]["allow"])
         if missing := set(TOOLS) - (registered & enabled):
             return False, "Missing " + ", ".join(sorted(missing)) + "."
-        return True, f"All {len(TOOLS)} tools loaded and enabled, including 11 productivity tools."
+        if not shutil.which("google-chrome"):
+            return False, "Install Google Chrome for the CDP browser tools."
+        if not callable(browser_actions.sync_playwright):
+            return False, "Install the Playwright package in the project venv."
+        return True, f"All {len(TOOLS)} tools loaded, including four Chrome CDP actions."
 
     def deskdive() -> tuple[bool, str]:
         server = config["mcp"]["servers"]["deskdive"]
@@ -97,12 +103,9 @@ def demo_check(languages: set[str]) -> int:
             probe.write_text(json.dumps({"mcp": {"servers": {"deskdive": server}}}))
             isolated = {**env, "OPENCLAW_STATE_DIR": directory, "OPENCLAW_CONFIG_PATH": str(probe)}
             result = json.loads(_command("openclaw", "mcp", "probe", "deskdive", "--json", env=isolated, timeout=20))
-        if not agent_bridge.DESKDIVE_TOOLS <= (set(result["tools"]) & enabled):
-            return False, "One or more DeskDive tools are unavailable."
-        session = server.get("env", {}).get("XDG_SESSION_TYPE") or os.environ.get("XDG_SESSION_TYPE")
-        if session == "wayland":
-            return True, "All six tools discovered. Wayland input confirmation requires X11."
-        return True, "All six tools discovered."
+        if set(result["tools"]) != agent_bridge.DESKDIVE_TOOLS or not agent_bridge.DESKDIVE_TOOLS <= enabled:
+            return False, "Expected only the DeskDive observation tool."
+        return True, "Observation tool available."
 
     functions = [
         ("PipeWire microphone", _microphone, "Check the default source with wpctl."),
